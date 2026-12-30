@@ -1,0 +1,49 @@
+import os
+from pathlib import Path
+from urllib.parse import quote_plus
+
+from dotenv import load_dotenv
+
+# Resolve backend/.env regardless of the current working directory.
+BACKEND_DIR = Path(__file__).resolve().parent.parent
+ENV_FILE = BACKEND_DIR / ".env"
+
+# Load variables from backend/.env into the process environment if the file exists.
+# Existing shell environment variables take precedence over .env values.
+load_dotenv(dotenv_path=ENV_FILE)
+
+
+def get_db_settings() -> dict[str, str]:
+    """Read MySQL connection settings from environment variables."""
+    return {
+        "host": os.getenv("DB_HOST", "127.0.0.1"),
+        "port": os.getenv("DB_PORT", "3306"),
+        "user": os.getenv("DB_USER", "root"),
+        "password": os.getenv("DB_PASSWORD", ""),
+        "name": os.getenv("DB_NAME", "url_shortener"),
+    }
+
+
+def get_database_url(include_db_name: bool = True) -> str:
+    """
+    Build a SQLAlchemy MySQL connection URL using PyMySQL.
+
+    If DATABASE_URL is explicitly set in the environment and `include_db_name` is True,
+    that URL is returned directly. Otherwise, the URL is assembled from DB_* variables
+    with password URL-encoding so special characters never break parsing.
+    """
+    explicit_url = os.getenv("DATABASE_URL")
+    if explicit_url and include_db_name:
+        return explicit_url
+
+    settings = get_db_settings()
+    encoded_user = quote_plus(settings["user"])
+    encoded_password = quote_plus(settings["password"])
+    base_url = (
+        f"mysql+pymysql://{encoded_user}:{encoded_password}"
+        f"@{settings['host']}:{settings['port']}"
+    )
+
+    if include_db_name:
+        return f"{base_url}/{settings['name']}?charset=utf8mb4"
+    return f"{base_url}/?charset=utf8mb4"
