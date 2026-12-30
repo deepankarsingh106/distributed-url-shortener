@@ -1,20 +1,36 @@
-from fastapi import Depends, FastAPI, HTTPException, status
+from datetime import datetime, timedelta, timezone
+
+from fastapi import Depends, FastAPI, HTTPException, Query, status
 from fastapi.responses import RedirectResponse
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import get_base_url
-from app.crud import create_url, get_url_by_short_code
+from app.crud import (
+    count_urls,
+    create_url,
+    get_url_by_short_code,
+    list_urls,
+    update_url_status,
+)
 from app.database import get_db, verify_connection
-from app.schemas import URLCreateRequest, URLCreateResponse
+from app.schemas import (
+    URLCreateRequest,
+    URLCreateResponse,
+    URLDetailResponse,
+    URLListResponse,
+    URLUpdateRequest,
+)
 from app.utils.short_code import DEFAULT_SHORT_CODE_LENGTH, generate_short_code
 
 MAX_SHORT_CODE_RETRIES = 5
+DEFAULT_PAGE_LIMIT = 20
+MAX_PAGE_LIMIT = 100
 
 app = FastAPI(
-    title="Distributed URL Shortener API",
-    description="FastAPI backend for the Distributed URL Shortener project (Stages 1-4).",
-    version="0.4.0",
+    title="Shortly — Distributed URL Shortener API",
+    description="FastAPI backend for the Distributed URL Shortener project (Stages 1-5).",
+    version="0.5.0",
 )
 
 
@@ -26,6 +42,11 @@ def _is_short_code_collision(exc: IntegrityError) -> bool:
         return True
     message = str(orig or exc).lower()
     return "duplicate entry" in message or "unique constraint" in message
+
+
+def _utc_now_naive() -> datetime:
+    """Return current UTC time without tzinfo to match MySQL DATETIME columns."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 @app.get("/")
@@ -69,6 +90,30 @@ def db_health_check(db: Session = Depends(get_db)) -> dict[str, str]:
     }
 
 
+@app.get("/api/urls", response_model=URLListResponse)
+def get_all_urls(
+    limit: int = Query(default=DEFAULT_PAGE_LIMIT, ge=1, le=MAX_PAGE_LIMIT),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> URLListResponse:
+    """Return a paginated list of stored URLs and total record count."""
+    try:
+        items = list_urls(db=db, limit=limit, offset=offset)
+        total = count_urls(db=db)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="A database error occurred while listing URLs.",
+        ) from exc
+
+    return URLListResponse(
+        items=[URLDetailResponse.model_validate(item) for item in items],
+        total=total,
+        limit=limit,
+        offset=offset,
+    )
+
+
 @app.post(
     "/api/urls",
     response_model=URLCreateResponse,
@@ -78,9 +123,46 @@ def create_short_url(
     payload: URLCreateRequest,
     db: Session = Depends(get_db),
 ) -> URLCreateResponse:
-    """Validate a long URL, generate a unique Base62 short code, store it in MySQL, and return it."""
+    """Create a shortened URL using an optional custom alias or a random Base62 short code."""
     original_url = str(payload.original_url)
     base_url = get_base_url()
+    expires_at = (
+        _utc_now_naive() + timedelta(hours=payload.expires_in_hours)
+        if payload.expires_in_hours is not None
+        else None
+    )
+
+    if payload.custom_alias is not None:
+        try:
+            url_record = create_url(
+                db=db,
+                original_url=original_url,
+                short_code=payload.custom_alias,
+                is_active=True,
+                expires_at=expires_at,
+            )
+            return URLCreateResponse(
+                original_url=url_record.original_url,
+                short_code=url_record.short_code,
+                short_url=f"{base_url}/{url_record.short_code}",
+                is_active=url_record.is_active,
+                expires_at=url_record.expires_at,
+            )
+        except IntegrityError as exc:
+            if _is_short_code_collision(exc):
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"Custom alias '{payload.custom_alias}' is already in use.",
+                ) from exc
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="A database integrity error occurred while saving the URL.",
+            ) from exc
+        except SQLAlchemyError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="A database error occurred while saving the URL.",
+            ) from exc
 
     for _ in range(MAX_SHORT_CODE_RETRIES):
         short_code = generate_short_code(length=DEFAULT_SHORT_CODE_LENGTH)
@@ -89,11 +171,15 @@ def create_short_url(
                 db=db,
                 original_url=original_url,
                 short_code=short_code,
+                is_active=True,
+                expires_at=expires_at,
             )
             return URLCreateResponse(
                 original_url=url_record.original_url,
                 short_code=url_record.short_code,
                 short_url=f"{base_url}/{url_record.short_code}",
+                is_active=url_record.is_active,
+                expires_at=url_record.expires_at,
             )
         except IntegrityError as exc:
             if _is_short_code_collision(exc):
@@ -115,20 +201,12 @@ def create_short_url(
     )
 
 
-# Keep this dynamic single-segment route last so static routes take precedence.
-@app.get(
-    "/{short_code}",
-    status_code=status.HTTP_302_FOUND,
-    responses={
-        302: {"description": "Redirect to the original URL."},
-        404: {"description": "Short code not found."},
-    },
-)
-def redirect_to_original_url(
+@app.get("/api/urls/{short_code}", response_model=URLDetailResponse)
+def get_url_details(
     short_code: str,
     db: Session = Depends(get_db),
-) -> RedirectResponse:
-    """Look up a short code in MySQL and redirect to its original URL (HTTP 302)."""
+) -> URLDetailResponse:
+    """Return full metadata for a specific shortened URL."""
     if not short_code.isascii():
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -147,6 +225,98 @@ def redirect_to_original_url(
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Short code '{short_code}' not found.",
+        )
+
+    return URLDetailResponse.model_validate(url_record)
+
+
+@app.patch("/api/urls/{short_code}", response_model=URLDetailResponse)
+def update_url(
+    short_code: str,
+    payload: URLUpdateRequest,
+    db: Session = Depends(get_db),
+) -> URLDetailResponse:
+    """Activate or deactivate a shortened URL without deleting its database record."""
+    if not short_code.isascii():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Short code '{short_code}' not found.",
+        )
+
+    try:
+        url_record = get_url_by_short_code(db=db, short_code=short_code)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="A database error occurred while retrieving the URL.",
+        ) from exc
+
+    if url_record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Short code '{short_code}' not found.",
+        )
+
+    try:
+        updated_record = update_url_status(
+            db=db,
+            url_record=url_record,
+            is_active=payload.is_active,
+        )
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="A database error occurred while updating the URL.",
+        ) from exc
+
+    return URLDetailResponse.model_validate(updated_record)
+
+
+# Keep this dynamic single-segment route last so static routes take precedence.
+@app.get(
+    "/{short_code}",
+    status_code=status.HTTP_302_FOUND,
+    responses={
+        302: {"description": "Redirect to the original URL."},
+        404: {"description": "Short code not found."},
+        410: {"description": "Short code has been deactivated or has expired."},
+    },
+)
+def redirect_to_original_url(
+    short_code: str,
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    """Look up a short code in MySQL, verify active/expiry status, and redirect (HTTP 302)."""
+    if not short_code.isascii():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Short code '{short_code}' not found.",
+        )
+
+    try:
+        url_record = get_url_by_short_code(db=db, short_code=short_code)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="A database error occurred while retrieving the URL.",
+        ) from exc
+
+    if url_record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Short code '{short_code}' not found.",
+        )
+
+    if not url_record.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail=f"Short code '{short_code}' has been deactivated.",
+        )
+
+    if url_record.expires_at is not None and url_record.expires_at <= _utc_now_naive():
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail=f"Short code '{short_code}' has expired.",
         )
 
     return RedirectResponse(

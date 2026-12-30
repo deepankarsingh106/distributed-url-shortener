@@ -85,9 +85,12 @@ def main() -> int:
         assert "/api/urls" in openapi["paths"]
         assert "/{short_code}" in openapi["paths"]
 
-        status_code, _, _ = _request("GET", "/api/urls")
-        assert status_code == 405, f"Expected 405 for GET /api/urls, got {status_code}"
-        print("[PASS] Existing routes (/, /health, /health/db, /docs, /openapi.json, GET /api/urls -> 405) unaffected.")
+        status_code, _, body = _request("GET", "/api/urls")
+        list_payload = json.loads(body)
+        assert status_code == 200 and "items" in list_payload and "total" in list_payload, (
+            f"Expected 200 paginated list for GET /api/urls, got {status_code}: {body}"
+        )
+        print("[PASS] Existing routes (/, /health, /health/db, /docs, /openapi.json, GET /api/urls -> 200) unaffected.")
 
         # 2. Successful redirect after creating a URL via POST /api/urls (Stage 3 -> Stage 4)
         target_url = "https://www.example.com/stage4/redirect-target?foo=bar"

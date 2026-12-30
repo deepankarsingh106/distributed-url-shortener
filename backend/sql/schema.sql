@@ -12,6 +12,8 @@ CREATE TABLE IF NOT EXISTS urls (
     original_url TEXT NOT NULL,
     short_code VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    expires_at DATETIME NULL,
     PRIMARY KEY (id),
     UNIQUE KEY uq_urls_short_code (short_code)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
