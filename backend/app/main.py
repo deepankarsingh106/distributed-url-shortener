@@ -1,9 +1,10 @@
 from fastapi import Depends, FastAPI, HTTPException, status
+from fastapi.responses import RedirectResponse
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.config import get_base_url
-from app.crud import create_url
+from app.crud import create_url, get_url_by_short_code
 from app.database import get_db, verify_connection
 from app.schemas import URLCreateRequest, URLCreateResponse
 from app.utils.short_code import DEFAULT_SHORT_CODE_LENGTH, generate_short_code
@@ -12,8 +13,8 @@ MAX_SHORT_CODE_RETRIES = 5
 
 app = FastAPI(
     title="Distributed URL Shortener API",
-    description="FastAPI backend for the Distributed URL Shortener project (Stages 1-3).",
-    version="0.3.0",
+    description="FastAPI backend for the Distributed URL Shortener project (Stages 1-4).",
+    version="0.4.0",
 )
 
 
@@ -111,4 +112,44 @@ def create_short_url(
     raise HTTPException(
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         detail="Could not generate a unique short code after multiple attempts. Please try again.",
+    )
+
+
+# Keep this dynamic single-segment route last so static routes take precedence.
+@app.get(
+    "/{short_code}",
+    status_code=status.HTTP_302_FOUND,
+    responses={
+        302: {"description": "Redirect to the original URL."},
+        404: {"description": "Short code not found."},
+    },
+)
+def redirect_to_original_url(
+    short_code: str,
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    """Look up a short code in MySQL and redirect to its original URL (HTTP 302)."""
+    if not short_code.isascii():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Short code '{short_code}' not found.",
+        )
+
+    try:
+        url_record = get_url_by_short_code(db=db, short_code=short_code)
+    except SQLAlchemyError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="A database error occurred while retrieving the URL.",
+        ) from exc
+
+    if url_record is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Short code '{short_code}' not found.",
+        )
+
+    return RedirectResponse(
+        url=url_record.original_url,
+        status_code=status.HTTP_302_FOUND,
     )
