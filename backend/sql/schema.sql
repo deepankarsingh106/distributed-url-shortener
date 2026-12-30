@@ -10,7 +10,7 @@ USE url_shortener;
 CREATE TABLE IF NOT EXISTS urls (
     id BIGINT NOT NULL AUTO_INCREMENT,
     original_url TEXT NOT NULL,
-    short_code VARCHAR(32) NOT NULL,
+    short_code VARCHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (id),
     UNIQUE KEY uq_urls_short_code (short_code)

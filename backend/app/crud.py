@@ -1,4 +1,5 @@
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.models import URL
@@ -8,17 +9,21 @@ def create_url(db: Session, original_url: str, short_code: str) -> URL:
     """
     INSERT a new row into the `urls` table.
 
-    Note: Stage 2 only performs basic database CRUD operations;
-    short_code is passed explicitly rather than generated automatically.
+    Rolls back the session on database errors so callers (such as collision
+    retry logic) can safely reuse the session.
     """
     url_record = URL(
         original_url=original_url,
         short_code=short_code,
     )
-    db.add(url_record)
-    db.commit()
-    db.refresh(url_record)
-    return url_record
+    try:
+        db.add(url_record)
+        db.commit()
+        db.refresh(url_record)
+        return url_record
+    except SQLAlchemyError:
+        db.rollback()
+        raise
 
 
 def get_url_by_id(db: Session, url_id: int) -> URL | None:

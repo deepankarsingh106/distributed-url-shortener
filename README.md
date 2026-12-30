@@ -1,6 +1,6 @@
-# Distributed URL Shortener — Stage 2
+# Distributed URL Shortener — Stage 3
 
-FastAPI + MySQL (SQLAlchemy + PyMySQL) backend foundation for the **Distributed URL Shortener** project.
+FastAPI + MySQL (SQLAlchemy + PyMySQL + Pydantic) backend for the **Distributed URL Shortener** project.
 
 ## Implemented Stages
 
@@ -10,7 +10,7 @@ FastAPI + MySQL (SQLAlchemy + PyMySQL) backend foundation for the **Distributed 
 - `GET /health` — Basic application liveness check
 - Interactive Swagger documentation at `/docs`
 
-### Stage 2 (MySQL Database Integration)
+### Stage 2 (Preserved)
 - Environment-based database configuration (`backend/app/config.py`, `backend/.env.example`)
 - SQLAlchemy Engine, `SessionLocal`, `Base`, and `get_db()` dependency (`backend/app/database.py`)
 - `URL` ORM model mapped to the `urls` table (`backend/app/models.py`)
@@ -19,18 +19,31 @@ FastAPI + MySQL (SQLAlchemy + PyMySQL) backend foundation for the **Distributed 
 - Database initialization and CRUD verification scripts (`backend/scripts/init_db.py`, `backend/scripts/test_db.py`)
 - Reference SQL schema (`backend/sql/schema.sql`)
 
+### Stage 3 (Create Short URLs)
+- Pydantic request and response schemas with HTTP/HTTPS URL validation (`backend/app/schemas.py`)
+- Cryptographically secure Base62 short-code generator producing 7-character alphanumeric codes (`backend/app/utils/short_code.py`)
+- `POST /api/urls` endpoint creating and persisting shortened URLs in MySQL with collision retry handling on the database uniqueness constraint (`backend/app/main.py`)
+- Automatic session rollback on database errors in `create_url()` (`backend/app/crud.py`)
+- Configurable `BASE_URL` setting defaulting to `http://localhost:8000` (`backend/app/config.py`)
+
+> URL redirection (`GET /{short_code}`) is intentionally not implemented yet (belongs to Stage 4).
+
 ## Project Structure
 
 ```text
 distributed-url-shortener/
 ├── backend/
 │   ├── app/
+│   │   ├── utils/
+│   │   │   ├── __init__.py
+│   │   │   └── short_code.py
 │   │   ├── __init__.py
 │   │   ├── config.py
 │   │   ├── crud.py
 │   │   ├── database.py
 │   │   ├── main.py
-│   │   └── models.py
+│   │   ├── models.py
+│   │   └── schemas.py
 │   ├── scripts/
 │   │   ├── init_db.py
 │   │   └── test_db.py
@@ -63,13 +76,13 @@ distributed-url-shortener/
    pip install -r requirements.txt
    ```
 
-4. Configure MySQL environment variables:
+4. Configure environment variables:
 
    ```powershell
    Copy-Item .env.example .env
    ```
 
-   Open `backend/.env` and set your actual `DB_PASSWORD` (and adjust `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_NAME` if needed).
+   Open `backend/.env` and set your actual `DB_PASSWORD` (and adjust `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_NAME`, or optional `BASE_URL` if needed).
 
 5. Create the `url_shortener` MySQL database and `urls` table:
 
@@ -79,14 +92,6 @@ distributed-url-shortener/
 
    *(Or run `backend/sql/schema.sql` directly in MySQL.)*
 
-## Testing Database Connection and CRUD Operations
-
-Run the verification script from `backend`:
-
-```powershell
-python scripts\test_db.py
-```
-
 ## Running the Application
 
 From the `backend` directory (with `.venv` activated):
@@ -95,32 +100,61 @@ From the `backend` directory (with `.venv` activated):
 uvicorn app.main:app --reload
 ```
 
-## Endpoints
+Interactive Swagger docs: `http://127.0.0.1:8000/docs`
 
-- `GET http://127.0.0.1:8000/`
+## API Endpoints
 
-  ```json
-  {
-      "message": "Distributed URL Shortener API",
-      "status": "running"
-  }
-  ```
+### `GET /`
+```json
+{
+    "message": "Distributed URL Shortener API",
+    "status": "running"
+}
+```
 
-- `GET http://127.0.0.1:8000/health`
+### `GET /health`
+```json
+{
+    "status": "ok"
+}
+```
 
-  ```json
-  {
-      "status": "ok"
-  }
-  ```
+### `GET /health/db`
+```json
+{
+    "status": "ok",
+    "database": "connected"
+}
+```
 
-- `GET http://127.0.0.1:8000/health/db`
+### `POST /api/urls`
 
-  ```json
-  {
-      "status": "ok",
-      "database": "connected"
-  }
-  ```
+Creates a new shortened URL and stores it in MySQL. Only `http` and `https` URLs are accepted.
 
-- Interactive API docs: `http://127.0.0.1:8000/docs`
+**Request:**
+```json
+{
+    "original_url": "https://www.example.com/very/long/url"
+}
+```
+
+**Response (`201 Created`):**
+```json
+{
+    "original_url": "https://www.example.com/very/long/url",
+    "short_code": "aB12xY9",
+    "short_url": "http://localhost:8000/aB12xY9"
+}
+```
+
+**PowerShell example:**
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/api/urls" `
+    -ContentType "application/json" `
+    -Body '{"original_url": "https://www.example.com/very/long/url"}'
+```
+
+**Error responses:**
+- `422 Unprocessable Entity` — Missing field, empty string, malformed JSON, or invalid/non-HTTP(S) URL.
+- `503 Service Unavailable` — Database error while saving the URL (safe generic message; credentials are never exposed).
+- `500 Internal Server Error` — Short-code collision retry limit reached or non-collision integrity error.

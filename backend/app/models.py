@@ -1,6 +1,7 @@
 from datetime import datetime
 
-from sqlalchemy import BigInteger, DateTime, String, Text, func
+from sqlalchemy import BigInteger, DateTime, Text, func
+from sqlalchemy.dialects.mysql import VARCHAR
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base
@@ -21,7 +22,8 @@ class URL(Base):
         nullable=False,
     )
     short_code: Mapped[str] = mapped_column(
-        String(32),
+        # Case-sensitive Base62 storage: "aB12xY9" != "ab12xy9"
+        VARCHAR(32, charset="ascii", collation="ascii_bin"),
         unique=True,
         index=True,
         nullable=False,

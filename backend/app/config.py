@@ -47,3 +47,8 @@ def get_database_url(include_db_name: bool = True) -> str:
     if include_db_name:
         return f"{base_url}/{settings['name']}?charset=utf8mb4"
     return f"{base_url}/?charset=utf8mb4"
+
+
+def get_base_url() -> str:
+    """Return the public base URL used when building full shortened URLs."""
+    return os.getenv("BASE_URL", "http://localhost:8000").rstrip("/")
