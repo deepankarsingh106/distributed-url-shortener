@@ -3,10 +3,11 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
 
+from app.security.url_validator import MAX_URL_LENGTH, validate_raw_url
+
 CUSTOM_ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9-]+$")
 MIN_ALIAS_LENGTH = 3
 MAX_ALIAS_LENGTH = 32
-MAX_URL_LENGTH = 2048
 MAX_EXPIRES_IN_HOURS = 8760  # 1 year
 RESERVED_ALIASES = {"api", "docs", "health", "openapi.json", "redoc"}
 
@@ -27,6 +28,13 @@ class URLCreateRequest(BaseModel):
             f"Optional expiration duration in hours (integer between 1 and {MAX_EXPIRES_IN_HOURS})."
         ),
     )
+
+    @field_validator("original_url", mode="before")
+    @classmethod
+    def validate_raw_original_url(cls, value):
+        if not isinstance(value, str):
+            raise ValueError("original_url must be a string.")
+        return validate_raw_url(value)
 
     @field_validator("original_url")
     @classmethod

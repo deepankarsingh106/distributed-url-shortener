@@ -73,3 +73,20 @@ def get_rate_limit_settings() -> tuple[int, int]:
         )
 
     return max_requests, window_seconds
+
+
+def get_block_private_urls() -> bool:
+    """
+    Read BLOCK_PRIVATE_URLS policy from environment variables.
+
+    Defaults to False for local development because redirects are client-side
+    (HTTP 302). Set to True in production or if server-side fetching is added.
+    """
+    raw_value = os.getenv("BLOCK_PRIVATE_URLS", "false").strip().lower()
+    if raw_value in {"true", "1", "yes"}:
+        return True
+    if raw_value in {"false", "0", "no"}:
+        return False
+    raise ValueError(
+        "BLOCK_PRIVATE_URLS must be a boolean value (true/false, 1/0, yes/no)."
+    )

@@ -1,4 +1,4 @@
-# Shortly — Distributed URL Shortener — Stage 6.1
+# Shortly — Distributed URL Shortener — Stage 6.1.2
 
 FastAPI + MySQL (SQLAlchemy + PyMySQL + Pydantic) backend for the **Distributed URL Shortener** project.
 
@@ -66,6 +66,13 @@ FastAPI + MySQL (SQLAlchemy + PyMySQL + Pydantic) backend for the **Distributed 
 - Uses the actual ASGI client IP (`request.client.host`) without trusting `X-Forwarded-For` (start Uvicorn with `--no-proxy-headers` locally so Uvicorn does not rewrite client IPs from loopback proxy headers)
 - Standard-library Stage 6.1 verification suite (`backend/scripts/test_stage6_1.py`)
 
+### Stage 6.1.2 (Stronger URL Validation)
+- Pre-normalization URL security validator using Python standard library `urllib.parse`, `ipaddress`, and minimal regexes (`backend/app/security/url_validator.py`)
+- Rejects control characters, whitespace-only/padded URLs, malformed percent-encoding, malformed hostnames/authorities, invalid ports (including `0`), invalid numeric dotted hosts, and URLs over `2048` characters before Pydantic strips or encodes characters
+- Allows public IPv4/IPv6 URLs, query parameters, fragments, and valid percent encoding
+- Configurable destination policy via `BLOCK_PRIVATE_URLS` (default `false` in `backend/app/config.py` and `.env.example`) to optionally block `localhost`, loopback, private, link-local, reserved, and IPv4-mapped IPv6 targets
+- Standard-library Stage 6.1.2 verification suite (`backend/scripts/test_stage6_1_2.py`)
+
 ## Project Structure
 
 ```text
@@ -74,7 +81,8 @@ distributed-url-shortener/
 │   ├── app/
 │   │   ├── security/
 │   │   │   ├── __init__.py
-│   │   │   └── rate_limiter.py
+│   │   │   ├── rate_limiter.py
+│   │   │   └── url_validator.py
 │   │   ├── utils/
 │   │   │   ├── __init__.py
 │   │   │   └── short_code.py
@@ -92,7 +100,8 @@ distributed-url-shortener/
 │   │   ├── test_redirect.py
 │   │   ├── test_stage5.py
 │   │   ├── test_stage6.py
-│   │   └── test_stage6_1.py
+│   │   ├── test_stage6_1.py
+│   │   └── test_stage6_1_2.py
 │   ├── sql/
 │   │   └── schema.sql
 │   ├── .env.example
@@ -376,4 +385,36 @@ When running the older multi-request regression scripts (`test_stage6.py`, `test
 ```powershell
 $env:RATE_LIMIT_REQUESTS = "200"
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
+```
+
+## Stage 6.1.2: Stronger URL Validation
+
+- **Why a pre-validator is needed:** Pydantic's `HttpUrl` silently strips `\r`, `\n`, and `\t`, encodes `\x00` to `%00`, accepts malformed percent encoding (`%ZZ`), accepts port `0`, and accepts malformed hostnames (`example..com`, `-bad.com`). Running `validate_raw_url()` in `mode="before"` catches these issues before Pydantic normalizes the string.
+- **Validation rules (`POST /api/urls`):**
+  - Only `http` and `https` schemes allowed (rejects missing schemes, `ftp`, `file`, `javascript`, `data`, etc.).
+  - Rejects empty, whitespace-only, or leading/trailing whitespace.
+  - Rejects ASCII control characters (`0x00–0x1F`, `0x7F`).
+  - Maximum URL length: `2048` characters.
+  - Rejects malformed percent encoding (any `%` not followed by two hex digits).
+  - Requires valid hostname/authority (no backslashes or spaces in netloc, valid RFC 1035/1123 labels, valid numeric IPv4/IPv6, rejects all-numeric obfuscated hosts like `2130706433`).
+  - Port must be between `1` and `65535`.
+  - Preserves valid paths, query parameters, fragments, valid percent encoding (e.g., `%20`), and public IPv4/IPv6 URLs.
+- **Accepted vs. rejected examples:**
+  - Accepted: `http://example.com`, `https://example.com/search?q=url+shortener#top`, `https://example.com/a%20b.pdf`, `http://93.184.216.34/page`, `http://[2606:2800:220:1:248:1893:25c8:1946]/page`
+  - Rejected (`422`): `ftp://example.com`, `javascript:alert(1)`, `http://example..com/`, `http://example.com:0/`, `http://example.com/bad%ZZ`, `http://example.com/\x00evil`, `http://example.com/\r\nHeader:x`
+- **Private-IP policy (`BLOCK_PRIVATE_URLS`):**
+  - Default is `false` for local development. Setting `BLOCK_PRIVATE_URLS=true` rejects `localhost`, `*.localhost`, loopback (`127.0.0.1`, `::1`), private (`10.x`, `172.16.x`, `192.168.x`, `fc00::/7`), link-local (`169.254.x`, `fe80::/10`), multicast/reserved/unspecified IPs, and IPv4-mapped IPv6 addresses (`::ffff:127.0.0.1`).
+  - **Important context:** Our redirect endpoint returns HTTP `302` and does **not** fetch destination URLs server-side, so blocking private IPs is not strictly required for basic redirection. It becomes critical if server-side fetching (URL previews, health probes, metadata scraping) is added later.
+- **Security limitations:**
+  - Does **not** prevent phishing, malware, spam, or malicious redirects.
+  - Does **not** perform DNS resolution at creation time (so a public domain resolving to a private IP — DNS rebinding — is not blocked).
+  - Does **not** block hex/octal IP encodings or embedded `user:pass@` URL credentials.
+  - Not production-grade security on its own.
+
+## Stage 6.1.2 Testing
+
+```powershell
+# Default server (BLOCK_PRIVATE_URLS=false, RATE_LIMIT_REQUESTS=10)
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
+python scripts\test_stage6_1_2.py
 ```
