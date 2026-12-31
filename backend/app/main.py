@@ -1,7 +1,8 @@
+import logging
 from datetime import datetime, timedelta, timezone
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
-from fastapi.responses import RedirectResponse
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse, RedirectResponse
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -15,13 +16,17 @@ from app.crud import (
 )
 from app.database import get_db, verify_connection
 from app.schemas import (
+    MAX_ALIAS_LENGTH,
     URLCreateRequest,
     URLCreateResponse,
     URLDetailResponse,
     URLListResponse,
     URLUpdateRequest,
 )
+from app.security.rate_limiter import enforce_create_url_rate_limit
 from app.utils.short_code import DEFAULT_SHORT_CODE_LENGTH, generate_short_code
+
+logger = logging.getLogger(__name__)
 
 MAX_SHORT_CODE_RETRIES = 5
 DEFAULT_PAGE_LIMIT = 20
@@ -29,9 +34,29 @@ MAX_PAGE_LIMIT = 100
 
 app = FastAPI(
     title="Shortly — Distributed URL Shortener API",
-    description="FastAPI backend for the Distributed URL Shortener project (Stages 1-5).",
-    version="0.5.0",
+    description="FastAPI backend for the Distributed URL Shortener project (Stages 1-6.1).",
+    version="0.6.1",
 )
+
+
+@app.exception_handler(SQLAlchemyError)
+def sqlalchemy_exception_handler(request: Request, exc: SQLAlchemyError) -> JSONResponse:
+    """Safety net ensuring unexpected SQLAlchemy errors return a safe JSON 503."""
+    logger.exception("Unhandled database error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        content={"detail": "Database service is temporarily unavailable."},
+    )
+
+
+@app.exception_handler(Exception)
+def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Safety net ensuring unexpected errors never leak stack traces or credentials."""
+    logger.exception("Unhandled server error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        content={"detail": "An unexpected internal error occurred."},
+    )
 
 
 def _is_short_code_collision(exc: IntegrityError) -> bool:
@@ -42,6 +67,11 @@ def _is_short_code_collision(exc: IntegrityError) -> bool:
         return True
     message = str(orig or exc).lower()
     return "duplicate entry" in message or "unique constraint" in message
+
+
+def _is_valid_lookup_code(short_code: str) -> bool:
+    """Reject non-ASCII or overlong short codes before querying the ascii_bin column."""
+    return short_code.isascii() and 1 <= len(short_code) <= MAX_ALIAS_LENGTH
 
 
 def _utc_now_naive() -> datetime:
@@ -72,10 +102,10 @@ def db_health_check(db: Session = Depends(get_db)) -> dict[str, str]:
     try:
         is_connected = verify_connection(db)
     except SQLAlchemyError as exc:
-        detail_message = str(exc.__cause__ or exc)
+        logger.exception("Database health check failed")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=f"Database connection failed: {detail_message}",
+            detail="Database connection failed.",
         ) from exc
 
     if not is_connected:
@@ -101,6 +131,7 @@ def get_all_urls(
         items = list_urls(db=db, limit=limit, offset=offset)
         total = count_urls(db=db)
     except SQLAlchemyError as exc:
+        logger.exception("Database error while listing URLs")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="A database error occurred while listing URLs.",
@@ -118,6 +149,8 @@ def get_all_urls(
     "/api/urls",
     response_model=URLCreateResponse,
     status_code=status.HTTP_201_CREATED,
+    dependencies=[Depends(enforce_create_url_rate_limit)],
+    responses={429: {"description": "Rate limit exceeded."}},
 )
 def create_short_url(
     payload: URLCreateRequest,
@@ -154,11 +187,13 @@ def create_short_url(
                     status_code=status.HTTP_409_CONFLICT,
                     detail=f"Custom alias '{payload.custom_alias}' is already in use.",
                 ) from exc
+            logger.exception("Non-collision integrity error while creating custom alias")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="A database integrity error occurred while saving the URL.",
             ) from exc
         except SQLAlchemyError as exc:
+            logger.exception("Database error while creating custom alias")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="A database error occurred while saving the URL.",
@@ -185,11 +220,13 @@ def create_short_url(
             if _is_short_code_collision(exc):
                 # Short code already exists in MySQL; retry with a new random code.
                 continue
+            logger.exception("Non-collision integrity error while creating short URL")
             raise HTTPException(
                 status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
                 detail="A database integrity error occurred while saving the URL.",
             ) from exc
         except SQLAlchemyError as exc:
+            logger.exception("Database error while creating short URL")
             raise HTTPException(
                 status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
                 detail="A database error occurred while saving the URL.",
@@ -207,7 +244,7 @@ def get_url_details(
     db: Session = Depends(get_db),
 ) -> URLDetailResponse:
     """Return full metadata for a specific shortened URL."""
-    if not short_code.isascii():
+    if not _is_valid_lookup_code(short_code):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Short code '{short_code}' not found.",
@@ -216,6 +253,7 @@ def get_url_details(
     try:
         url_record = get_url_by_short_code(db=db, short_code=short_code)
     except SQLAlchemyError as exc:
+        logger.exception("Database error while retrieving URL details")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="A database error occurred while retrieving the URL.",
@@ -237,7 +275,7 @@ def update_url(
     db: Session = Depends(get_db),
 ) -> URLDetailResponse:
     """Activate or deactivate a shortened URL without deleting its database record."""
-    if not short_code.isascii():
+    if not _is_valid_lookup_code(short_code):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Short code '{short_code}' not found.",
@@ -246,6 +284,7 @@ def update_url(
     try:
         url_record = get_url_by_short_code(db=db, short_code=short_code)
     except SQLAlchemyError as exc:
+        logger.exception("Database error while retrieving URL for update")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="A database error occurred while retrieving the URL.",
@@ -264,6 +303,7 @@ def update_url(
             is_active=payload.is_active,
         )
     except SQLAlchemyError as exc:
+        logger.exception("Database error while updating URL status")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="A database error occurred while updating the URL.",
@@ -287,7 +327,7 @@ def redirect_to_original_url(
     db: Session = Depends(get_db),
 ) -> RedirectResponse:
     """Look up a short code in MySQL, verify active/expiry status, and redirect (HTTP 302)."""
-    if not short_code.isascii():
+    if not _is_valid_lookup_code(short_code):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Short code '{short_code}' not found.",
@@ -296,6 +336,7 @@ def redirect_to_original_url(
     try:
         url_record = get_url_by_short_code(db=db, short_code=short_code)
     except SQLAlchemyError as exc:
+        logger.exception("Database error while redirecting URL")
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="A database error occurred while retrieving the URL.",

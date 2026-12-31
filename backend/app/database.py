@@ -11,10 +11,16 @@ class Base(DeclarativeBase):
 
 
 # The Engine manages the connection pool to MySQL.
-# pool_pre_ping=True tests connections before checkout so stale connections are recycled.
+# - pool_pre_ping=True verifies connections before checkout so stale connections are recycled.
+# - pool_recycle=1800 refreshes idle connections before MySQL wait_timeout closes them.
+# - pool_size / max_overflow cap simultaneous DB connections safely under concurrency.
 engine = create_engine(
     get_database_url(include_db_name=True),
     pool_pre_ping=True,
+    pool_size=10,
+    max_overflow=20,
+    pool_timeout=30,
+    pool_recycle=1800,
     echo=False,
 )
 
@@ -28,12 +34,15 @@ SessionLocal = sessionmaker(
 
 def get_db() -> Generator[Session, None, None]:
     """
-    FastAPI dependency that provides a database session for a single request
-    and guarantees it is closed when the request finishes.
+    FastAPI dependency that provides an independent database session per request,
+    rolls back any uncommitted transaction on error, and always closes the session.
     """
     db = SessionLocal()
     try:
         yield db
+    except Exception:
+        db.rollback()
+        raise
     finally:
         db.close()
 

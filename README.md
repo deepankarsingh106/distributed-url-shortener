@@ -1,4 +1,4 @@
-# Shortly — Distributed URL Shortener — Stage 5
+# Shortly — Distributed URL Shortener — Stage 6.1
 
 FastAPI + MySQL (SQLAlchemy + PyMySQL + Pydantic) backend for the **Distributed URL Shortener** project.
 
@@ -42,12 +42,39 @@ FastAPI + MySQL (SQLAlchemy + PyMySQL + Pydantic) backend for the **Distributed 
 - Safe, idempotent migration script (`backend/scripts/migrate_stage5.py`) adding `is_active` and `expires_at` without deleting existing records
 - Standard-library Stage 5 verification suite (`backend/scripts/test_stage5.py`)
 
+### Stage 6 (Validation, Security and Reliability)
+- Tightened Pydantic input validation (`backend/app/schemas.py`):
+  - Enforced `MAX_URL_LENGTH = 2048` on `original_url`
+  - Enforced `MAX_EXPIRES_IN_HOURS = 8760` (1 year) to prevent `timedelta` overflow (`500`)
+  - Explicitly rejected boolean, string, and float values (e.g., `true`, `"24"`, `1.5`) for `expires_in_hours`
+  - Set `extra="forbid"` on `URLCreateRequest` and `URLUpdateRequest` to reject unexpected fields with `422`
+- Hardened SQLAlchemy engine pooling and session rollback (`backend/app/database.py`):
+  - Configured explicit pool parameters (`pool_size=10`, `max_overflow=20`, `pool_timeout=30`, `pool_recycle=1800`, `pool_pre_ping=True`)
+  - Added `except Exception: db.rollback(); raise` in `get_db()` before `finally: db.close()`
+- Hardened error handling and logging (`backend/app/main.py`):
+  - Removed raw database error text from `GET /health/db` (returns safe `"Database connection failed."`)
+  - Added server-side logging via Python's `logging` module
+  - Added global `SQLAlchemyError` (`503`) and `Exception` (`500`) JSON safety-net handlers
+  - Added `_is_valid_lookup_code()` rejecting non-ASCII and >32-character short codes before querying MySQL
+- Standard-library Stage 6 verification suite (`backend/scripts/test_stage6.py`) including rollback, DB failure sanitization, and 10-thread concurrency/race-condition tests
+
+### Stage 6.1 (Rate Limiting)
+- Thread-safe, in-memory **Sliding Window Log** IP rate limiter using `collections.deque`, `time.monotonic()`, and `threading.Lock` (`backend/app/security/rate_limiter.py`)
+- Applied exclusively to `POST /api/urls` via FastAPI dependency injection (`enforce_create_url_rate_limit`) before database operations
+- Configurable via `RATE_LIMIT_REQUESTS` (default `10`) and `RATE_LIMIT_WINDOW_SECONDS` (default `60`) in `backend/app/config.py` and `.env.example`
+- Returns HTTP `429 Too Many Requests` with a JSON `detail` message and `Retry-After` header
+- Uses the actual ASGI client IP (`request.client.host`) without trusting `X-Forwarded-For` (start Uvicorn with `--no-proxy-headers` locally so Uvicorn does not rewrite client IPs from loopback proxy headers)
+- Standard-library Stage 6.1 verification suite (`backend/scripts/test_stage6_1.py`)
+
 ## Project Structure
 
 ```text
 distributed-url-shortener/
 ├── backend/
 │   ├── app/
+│   │   ├── security/
+│   │   │   ├── __init__.py
+│   │   │   └── rate_limiter.py
 │   │   ├── utils/
 │   │   │   ├── __init__.py
 │   │   │   └── short_code.py
@@ -63,7 +90,9 @@ distributed-url-shortener/
 │   │   ├── migrate_stage5.py
 │   │   ├── test_db.py
 │   │   ├── test_redirect.py
-│   │   └── test_stage5.py
+│   │   ├── test_stage5.py
+│   │   ├── test_stage6.py
+│   │   └── test_stage6_1.py
 │   ├── sql/
 │   │   └── schema.sql
 │   ├── .env.example
@@ -289,4 +318,62 @@ python scripts\migrate_stage5.py
 python scripts\test_db.py
 python scripts\test_redirect.py
 python scripts\test_stage5.py
+```
+
+## Stage 6: Security, Reliability & Architecture Notes
+
+- **Error handling:** All database failures are logged server-side with Python's `logging` module and return consistent JSON responses (`503` / `500`) without leaking credentials, usernames, hosts, or SQL text — including `GET /health/db`. Global handlers for `SQLAlchemyError` and unexpected `Exception` act as a safety net.
+- **Transaction handling:** `create_url()` and `update_url_status()` commit only on success and call `db.rollback()` on `SQLAlchemyError`. `get_db()` guarantees one independent session per request, rolls back on any unhandled exception, and always closes the session in `finally`.
+- **Race-condition protection:** Custom aliases and random Base62 codes rely on the MySQL `UNIQUE` index on `short_code` (`ascii` / `ascii_bin` case-sensitive collation) as the final source of truth rather than a racy check-then-insert query. Concurrent inserts for the same alias result in one `201 Created` and `409 Conflict` for all conflicting requests.
+- **Connection pooling:** `create_engine()` explicitly configures `pool_size=10`, `max_overflow=20`, `pool_timeout=30`, `pool_recycle=1800`, and `pool_pre_ping=True`.
+- **SQL injection & secrets:** All queries use SQLAlchemy ORM / parameterized queries. Credentials remain in `backend/.env`, which is ignored by `.gitignore` and not tracked by Git.
+
+## Stage 6 Testing
+
+With the server running (`python -m uvicorn app.main:app --reload` from `backend`), run:
+
+```powershell
+python scripts\test_db.py
+python scripts\test_redirect.py
+python scripts\test_stage5.py
+python scripts\test_stage6.py
+```
+
+## Stage 6.1: Rate Limiting (Sliding Window Log)
+
+- **Scope:** Only `POST /api/urls` is rate-limited; health, listing, details, update, and redirect endpoints are unaffected.
+- **Algorithm:** For each client IP, a `collections.deque` stores `time.monotonic()` timestamps of allowed requests. On every request, timestamps older than `RATE_LIMIT_WINDOW_SECONDS` are popped from the left. If fewer than `RATE_LIMIT_REQUESTS` remain, the new timestamp is appended and the request proceeds; otherwise the request is rejected without recording its timestamp. Stale inactive client entries are pruned periodically to prevent unbounded memory growth.
+- **Client IP tracking:** Reads `request.client.host` directly and ignores spoofable `X-Forwarded-For` headers. Start Uvicorn with `--no-proxy-headers` for local development because Uvicorn enables proxy-header rewriting from `127.0.0.1` by default.
+- **Configuration (`.env` / environment variables):**
+  ```dotenv
+  RATE_LIMIT_REQUESTS=10
+  RATE_LIMIT_WINDOW_SECONDS=60
+  ```
+- **HTTP `429` & `Retry-After`:** When the limit is exceeded, returns `429 Too Many Requests` with JSON `{"detail": "Rate limit exceeded. ..."}` and a `Retry-After: <seconds>` header calculated from when the oldest timestamp in the window expires.
+- **Concurrency protection:** A `threading.Lock` guards all reads, evictions, appends, and inactive-client cleanups on the shared timestamp dictionary so simultaneous requests cannot bypass the limit.
+- **Known in-memory limitations:**
+  - Counters reset whenever the application restarts.
+  - Multiple Uvicorn workers maintain separate counters.
+  - Multiple application instances do not share counters.
+  - This is intentionally **not** distributed rate limiting; Redis-based rate limiting is reserved for a later stage.
+
+## Stage 6.1 Testing
+
+Start the server with default limits (`10` requests per `60` seconds) and proxy header rewriting disabled:
+
+```powershell
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
+```
+
+Run the Stage 6.1 test suite in a second terminal:
+
+```powershell
+python scripts\test_stage6_1.py
+```
+
+When running the older multi-request regression scripts (`test_stage6.py`, `test_stage5.py`, `test_redirect.py`) back-to-back from `127.0.0.1`, start the test server with a higher temporary limit:
+
+```powershell
+$env:RATE_LIMIT_REQUESTS = "200"
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
 ```

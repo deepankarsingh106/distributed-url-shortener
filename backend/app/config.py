@@ -52,3 +52,24 @@ def get_database_url(include_db_name: bool = True) -> str:
 def get_base_url() -> str:
     """Return the public base URL used when building full shortened URLs."""
     return os.getenv("BASE_URL", "http://localhost:8000").rstrip("/")
+
+
+def get_rate_limit_settings() -> tuple[int, int]:
+    """Read and validate (max_requests, window_seconds) from environment variables."""
+    raw_requests = os.getenv("RATE_LIMIT_REQUESTS", "10")
+    raw_window = os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60")
+
+    try:
+        max_requests = int(raw_requests)
+        window_seconds = int(raw_window)
+    except ValueError as exc:
+        raise ValueError(
+            "RATE_LIMIT_REQUESTS and RATE_LIMIT_WINDOW_SECONDS must be positive integers."
+        ) from exc
+
+    if max_requests < 1 or window_seconds < 1:
+        raise ValueError(
+            "RATE_LIMIT_REQUESTS and RATE_LIMIT_WINDOW_SECONDS must be at least 1."
+        )
+
+    return max_requests, window_seconds

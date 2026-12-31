@@ -6,6 +6,8 @@ from pydantic import BaseModel, ConfigDict, Field, HttpUrl, field_validator
 CUSTOM_ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9-]+$")
 MIN_ALIAS_LENGTH = 3
 MAX_ALIAS_LENGTH = 32
+MAX_URL_LENGTH = 2048
+MAX_EXPIRES_IN_HOURS = 8760  # 1 year
 RESERVED_ALIASES = {"api", "docs", "health", "openapi.json", "redoc"}
 
 
@@ -20,8 +22,30 @@ class URLCreateRequest(BaseModel):
     expires_in_hours: int | None = Field(
         default=None,
         gt=0,
-        description="Optional expiration duration in hours (must be a positive integer).",
+        le=MAX_EXPIRES_IN_HOURS,
+        description=(
+            f"Optional expiration duration in hours (integer between 1 and {MAX_EXPIRES_IN_HOURS})."
+        ),
     )
+
+    @field_validator("original_url")
+    @classmethod
+    def validate_original_url_length(cls, value: HttpUrl) -> HttpUrl:
+        if len(str(value)) > MAX_URL_LENGTH:
+            raise ValueError(
+                f"original_url must not exceed {MAX_URL_LENGTH} characters."
+            )
+        return value
+
+    @field_validator("expires_in_hours", mode="before")
+    @classmethod
+    def require_plain_int_expiration(cls, value):
+        # Reject booleans (bool subclasses int in Python) and coerced strings/floats like "24" or 1.5.
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise ValueError("expires_in_hours must be a positive integer.")
+        return value
 
     @field_validator("custom_alias")
     @classmethod
@@ -41,13 +65,14 @@ class URLCreateRequest(BaseModel):
         return value
 
     model_config = ConfigDict(
+        extra="forbid",
         json_schema_extra={
             "example": {
                 "original_url": "https://www.example.com/very/long/url",
                 "custom_alias": "my-portfolio",
                 "expires_in_hours": 24,
             }
-        }
+        },
     )
 
 
@@ -100,9 +125,10 @@ class URLUpdateRequest(BaseModel):
     is_active: bool
 
     model_config = ConfigDict(
+        extra="forbid",
         json_schema_extra={
             "example": {
                 "is_active": False,
             }
-        }
+        },
     )
