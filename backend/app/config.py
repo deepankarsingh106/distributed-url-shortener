@@ -114,3 +114,17 @@ def get_redis_settings() -> dict[str, str | int]:
         "port": port,
         "db": db,
     }
+
+
+def get_cache_ttl_seconds() -> int:
+    """Read and validate the default Redis cache TTL (in seconds) for non-expiring URLs."""
+    raw_ttl = os.getenv("REDIS_CACHE_TTL_SECONDS", "3600")
+    try:
+        ttl_seconds = int(raw_ttl)
+    except ValueError as exc:
+        raise ValueError("REDIS_CACHE_TTL_SECONDS must be a positive integer.") from exc
+
+    if ttl_seconds < 1:
+        raise ValueError("REDIS_CACHE_TTL_SECONDS must be at least 1.")
+
+    return ttl_seconds

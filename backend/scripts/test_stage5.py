@@ -21,6 +21,7 @@ BACKEND_DIR = Path(__file__).resolve().parent.parent
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
+from app.cache import invalidate_cached_url  # noqa: E402
 from app.crud import get_url_by_short_code  # noqa: E402
 from app.database import SessionLocal  # noqa: E402
 from app.main import MAX_SHORT_CODE_RETRIES, create_short_url  # noqa: E402
@@ -242,6 +243,8 @@ def main() -> int:
         assert exp_row is not None
         exp_row.expires_at = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=5)
         db.commit()
+        # Direct SQL mutation bypasses API invalidation; clear cache entry to simulate clock expiry.
+        invalidate_cached_url(exp_code, record_metrics=False)
         st, _, txt = _request("GET", f"/{exp_code}")
         assert st == 410 and "expired" in json.loads(txt)["detail"].lower()
         print(f"[PASS] 14. Expired URL /{exp_code} -> 410 Gone")
@@ -289,6 +292,7 @@ def main() -> int:
         return 0
     finally:
         for short_code in created_codes:
+            invalidate_cached_url(short_code, record_metrics=False)
             row = get_url_by_short_code(db, short_code)
             if row is not None:
                 db.delete(row)

@@ -7,6 +7,12 @@ from redis.exceptions import RedisError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
+from app.cache import (
+    cache_metrics,
+    get_cached_url,
+    invalidate_cached_url,
+    set_cached_url,
+)
 from app.config import get_base_url
 from app.crud import (
     count_urls,
@@ -19,6 +25,7 @@ from app.database import get_db, verify_connection
 from app.redis_client import verify_redis_connection
 from app.schemas import (
     MAX_ALIAS_LENGTH,
+    CacheMetricsResponse,
     URLCreateRequest,
     URLCreateResponse,
     URLDetailResponse,
@@ -36,8 +43,8 @@ MAX_PAGE_LIMIT = 100
 
 app = FastAPI(
     title="Shortly — Distributed URL Shortener API",
-    description="FastAPI backend for the Distributed URL Shortener project (Stages 1-7.2).",
-    version="0.7.2",
+    description="FastAPI backend for the Distributed URL Shortener project (Stages 1-7).",
+    version="0.7.3",
 )
 
 
@@ -176,6 +183,12 @@ def redis_health_check() -> dict[str, str]:
         "status": "ok",
         "redis": "connected",
     }
+
+
+@app.get("/metrics/cache", response_model=CacheMetricsResponse)
+def get_cache_metrics() -> CacheMetricsResponse:
+    """Return safe, in-memory Redis cache observability counters."""
+    return CacheMetricsResponse(**cache_metrics.snapshot())
 
 
 @app.get("/api/urls", response_model=URLListResponse)
@@ -367,6 +380,10 @@ def update_url(
             detail="A database error occurred while updating the URL.",
         ) from exc
 
+    # Invalidate cache on any status change (deactivation or reactivation).
+    # Redis errors are logged safely and never fail the already-committed MySQL update.
+    invalidate_cached_url(updated_record.short_code)
+
     return URLDetailResponse.model_validate(updated_record)
 
 
@@ -384,11 +401,23 @@ def redirect_to_original_url(
     short_code: str,
     db: Session = Depends(get_db),
 ) -> RedirectResponse:
-    """Look up a short code in MySQL, verify active/expiry status, and redirect (HTTP 302)."""
+    """Redirect using Redis cache-aside with MySQL as source of truth and safe fallback."""
     if not _is_valid_lookup_code(short_code):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Short code '{short_code}' not found.",
+        )
+
+    cached_url, cache_expired = get_cached_url(short_code)
+    if cache_expired:
+        raise HTTPException(
+            status_code=status.HTTP_410_GONE,
+            detail=f"Short code '{short_code}' has expired.",
+        )
+    if cached_url is not None:
+        return RedirectResponse(
+            url=cached_url.original_url,
+            status_code=status.HTTP_302_FOUND,
         )
 
     try:
@@ -417,6 +446,13 @@ def redirect_to_original_url(
             status_code=status.HTTP_410_GONE,
             detail=f"Short code '{short_code}' has expired.",
         )
+
+    # Cache only active, non-expired URLs; write errors are logged safely without failing redirect.
+    set_cached_url(
+        short_code=url_record.short_code,
+        original_url=url_record.original_url,
+        expires_at=url_record.expires_at,
+    )
 
     return RedirectResponse(
         url=url_record.original_url,

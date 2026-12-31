@@ -9,7 +9,7 @@ CUSTOM_ALIAS_PATTERN = re.compile(r"^[A-Za-z0-9-]+$")
 MIN_ALIAS_LENGTH = 3
 MAX_ALIAS_LENGTH = 32
 MAX_EXPIRES_IN_HOURS = 8760  # 1 year
-RESERVED_ALIASES = {"api", "docs", "health", "openapi.json", "redoc"}
+RESERVED_ALIASES = {"api", "docs", "health", "metrics", "openapi.json", "redoc"}
 
 
 class URLCreateRequest(BaseModel):
@@ -140,3 +140,13 @@ class URLUpdateRequest(BaseModel):
             }
         },
     )
+
+
+class CacheMetricsResponse(BaseModel):
+    """Observability metrics returned by GET /metrics/cache."""
+
+    cache_hits: int
+    cache_misses: int
+    redis_errors: int
+    mysql_fallbacks: int
+    hit_rate_percent: float

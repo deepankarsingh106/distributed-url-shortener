@@ -1,4 +1,4 @@
-# Shortly — Distributed URL Shortener — Stage 7.2
+# Shortly — Distributed URL Shortener — Stage 7
 
 FastAPI + MySQL (SQLAlchemy + PyMySQL + Pydantic) backend for the **Distributed URL Shortener** project.
 
@@ -80,6 +80,15 @@ FastAPI + MySQL (SQLAlchemy + PyMySQL + Pydantic) backend for the **Distributed 
 - FastAPI startup remains non-blocking even if Redis is offline; caching is reserved for Stage 7.3
 - Stage 7.2 verification suite (`backend/scripts/test_stage7_2.py`)
 
+### Stage 7 (Complete Redis Caching, Invalidation, Observability & Benchmarking)
+- Cache-aside URL lookup and caching (`backend/app/cache.py`) integrated into `GET /{short_code}` (`backend/app/main.py`)
+- Case-sensitive key format `url:<short_code>` storing `original_url` and `expires_at` JSON
+- Bounded Redis TTL via `REDIS_CACHE_TTL_SECONDS` (default `3600`s) capped at remaining URL lifetime for expiring links
+- Automatic cache invalidation on `PATCH /api/urls/{short_code}` (deactivation and reactivation) without failing MySQL updates if Redis is down
+- Graceful MySQL fallback on Redis outages across redirects, creation, and management
+- Thread-safe cache metrics (`cache_hits`, `cache_misses`, `redis_errors`, `mysql_fallbacks`, `hit_rate_percent`) exposed at `GET /metrics/cache`
+- Stage 7 verification suite (`backend/scripts/test_stage7.py`) and benchmark script (`backend/scripts/benchmark_stage7.py`)
+
 ## Project Structure
 
 ```text
@@ -94,6 +103,7 @@ distributed-url-shortener/
 │   │   │   ├── __init__.py
 │   │   │   └── short_code.py
 │   │   ├── __init__.py
+│   │   ├── cache.py
 │   │   ├── config.py
 │   │   ├── crud.py
 │   │   ├── database.py
@@ -103,6 +113,7 @@ distributed-url-shortener/
 │   │   └── schemas.py
 │   ├── scripts/
 │   │   ├── init_db.py
+│   │   ├── benchmark_stage7.py
 │   │   ├── migrate_stage5.py
 │   │   ├── test_db.py
 │   │   ├── test_redirect.py
@@ -110,6 +121,7 @@ distributed-url-shortener/
 │   │   ├── test_stage6.py
 │   │   ├── test_stage6_1.py
 │   │   ├── test_stage6_1_2.py
+│   │   ├── test_stage7.py
 │   │   └── test_stage7_2.py
 │   ├── sql/
 │   │   └── schema.sql
@@ -463,3 +475,50 @@ python scripts\test_stage6_1_2.py
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
 python scripts\test_stage7_2.py
 ```
+
+## Stage 7: Complete Redis Caching & Performance Optimization
+
+- **Architecture & Cache-Aside Flow (`GET /{short_code}`):**
+  1. Reject non-ASCII or >32-character short codes (`404`).
+  2. Check Redis using key `url:<short_code>` (exact case preserved).
+  3. On cache **HIT** (and not expired), return HTTP `302` immediately without querying MySQL.
+  4. On cache **MISS** (or Redis error fallback), query MySQL (`urls` table).
+  5. Verify the row exists (`404`), `is_active` is `True` (`410`), and `expires_at` is not past (`410`).
+  6. Store valid URLs in Redis with bounded TTL (`SETEX`), then return HTTP `302`.
+  - Invalid, missing, deactivated, and expired URLs are **never** cached.
+- **Key Format & Configuration:**
+  - Key: `url:<short_code>` (e.g., `url:aB12xY9` is distinct from `url:ab12xy9`).
+  - Default TTL env var in `.env` / `.env.example`: `REDIS_CACHE_TTL_SECONDS=3600`.
+- **TTL & Expiration Strategy:**
+  - Non-expiring URLs (`expires_at=NULL`) use `REDIS_CACHE_TTL_SECONDS`.
+  - Expiring URLs use `min(REDIS_CACHE_TTL_SECONDS, remaining_seconds)` so Redis keys never outlive MySQL expiration. Cache HITs also re-check `expires_at` against UTC now as a safeguard.
+- **Cache Invalidation (`PATCH /api/urls/{short_code}`):**
+  - Any activation or deactivation deletes `url:<short_code>` from Redis after MySQL commits, preventing stale inactive or active entries from persisting.
+  - Redis deletion errors are logged safely and never fail an already-committed MySQL update.
+- **Graceful Redis Failure Fallback:**
+  - If Redis is down during `GET`, `SETEX`, or `DELETE`, errors are caught and logged without exposing host, port, or credentials; redirects fall back to MySQL, and `POST`/`PATCH` continue working normally.
+- **Cache Observability (`GET /metrics/cache`):**
+  ```json
+  {
+      "cache_hits": 100,
+      "cache_misses": 12,
+      "redis_errors": 0,
+      "mysql_fallbacks": 0,
+      "hit_rate_percent": 89.29
+  }
+  ```
+- **Stage 7 Testing & Benchmarking:**
+  ```powershell
+  # Start server (use higher rate limit for full automated test/benchmark batch)
+  $env:RATE_LIMIT_REQUESTS = "200"
+  python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
+
+  # Run Stage 7 tests and benchmark
+  python scripts\test_stage7.py
+  python scripts\benchmark_stage7.py
+  ```
+- **Known Limitations:**
+  - Cache metrics (`CacheMetrics`) are in-memory per worker process and reset on restart.
+  - Under extreme concurrent `GET` + `PATCH` interleaving, a classic cache-aside stale-write window exists where an in-flight miss could re-cache a concurrently deactivated URL until the next invalidation or TTL expiry.
+  - Direct manual SQL updates bypassing the API do not trigger Redis invalidation automatically.
+  - Negative caching (caching `404`s) is intentionally omitted in this stage.
