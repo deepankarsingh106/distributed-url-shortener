@@ -1,4 +1,4 @@
-# Shortly — Distributed URL Shortener — Stage 6.1.2
+# Shortly — Distributed URL Shortener — Stage 7.2
 
 FastAPI + MySQL (SQLAlchemy + PyMySQL + Pydantic) backend for the **Distributed URL Shortener** project.
 
@@ -73,6 +73,13 @@ FastAPI + MySQL (SQLAlchemy + PyMySQL + Pydantic) backend for the **Distributed 
 - Configurable destination policy via `BLOCK_PRIVATE_URLS` (default `false` in `backend/app/config.py` and `.env.example`) to optionally block `localhost`, loopback, private, link-local, reserved, and IPv4-mapped IPv6 targets
 - Standard-library Stage 6.1.2 verification suite (`backend/scripts/test_stage6_1_2.py`)
 
+### Stage 7.2 (Redis Connection Integration)
+- Reusable `redis.Redis` client configured with `decode_responses=True` and lazy connection pooling (`backend/app/redis_client.py`)
+- Environment-based Redis settings (`REDIS_HOST=127.0.0.1`, `REDIS_PORT=6379`, `REDIS_DB=0`) in `backend/app/config.py` and `.env.example`
+- `GET /health/redis` connectivity check endpoint returning `200` when connected or safe `503` without exposing internal details when Redis is unavailable (`backend/app/main.py`)
+- FastAPI startup remains non-blocking even if Redis is offline; caching is reserved for Stage 7.3
+- Stage 7.2 verification suite (`backend/scripts/test_stage7_2.py`)
+
 ## Project Structure
 
 ```text
@@ -92,6 +99,7 @@ distributed-url-shortener/
 │   │   ├── database.py
 │   │   ├── main.py
 │   │   ├── models.py
+│   │   ├── redis_client.py
 │   │   └── schemas.py
 │   ├── scripts/
 │   │   ├── init_db.py
@@ -101,7 +109,8 @@ distributed-url-shortener/
 │   │   ├── test_stage5.py
 │   │   ├── test_stage6.py
 │   │   ├── test_stage6_1.py
-│   │   └── test_stage6_1_2.py
+│   │   ├── test_stage6_1_2.py
+│   │   └── test_stage7_2.py
 │   ├── sql/
 │   │   └── schema.sql
 │   ├── .env.example
@@ -192,6 +201,24 @@ Interactive Swagger docs: `http://127.0.0.1:8000/docs`
 {
     "status": "ok",
     "database": "connected"
+}
+```
+
+### `GET /health/redis`
+Verifies connectivity to Redis (running via WSL2 Ubuntu on `127.0.0.1:6379` by default) using a lightweight `PING` command.
+
+**Response (`200 OK`):**
+```json
+{
+    "status": "ok",
+    "redis": "connected"
+}
+```
+
+**Response (`503 Service Unavailable` when Redis is down):**
+```json
+{
+    "detail": "Redis connection failed."
 }
 ```
 
@@ -417,4 +444,22 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
 # Default server (BLOCK_PRIVATE_URLS=false, RATE_LIMIT_REQUESTS=10)
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
 python scripts\test_stage6_1_2.py
+```
+
+## Stage 7.2: Redis Connection Integration
+
+- **Configuration (`.env` / environment variables):**
+  ```dotenv
+  REDIS_HOST=127.0.0.1
+  REDIS_PORT=6379
+  REDIS_DB=0
+  ```
+- **Lazy connection pool:** `backend/app/redis_client.py` configures a shared `redis.Redis(..., decode_responses=True, socket_connect_timeout=2, socket_timeout=2)` client. Creating the client does not open a socket until a command runs, so FastAPI starts normally even if Redis is offline.
+- **No caching yet:** Stage 7.2 establishes and verifies Redis connectivity only; URL caching belongs to Stage 7.3.
+
+## Stage 7.2 Testing
+
+```powershell
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8000 --no-proxy-headers
+python scripts\test_stage7_2.py
 ```

@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse, RedirectResponse
+from redis.exceptions import RedisError
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -15,6 +16,7 @@ from app.crud import (
     update_url_status,
 )
 from app.database import get_db, verify_connection
+from app.redis_client import verify_redis_connection
 from app.schemas import (
     MAX_ALIAS_LENGTH,
     URLCreateRequest,
@@ -34,8 +36,8 @@ MAX_PAGE_LIMIT = 100
 
 app = FastAPI(
     title="Shortly — Distributed URL Shortener API",
-    description="FastAPI backend for the Distributed URL Shortener project (Stages 1-6.1).",
-    version="0.6.1",
+    description="FastAPI backend for the Distributed URL Shortener project (Stages 1-7.2).",
+    version="0.7.2",
 )
 
 
@@ -59,6 +61,11 @@ def _log_db_error(context: str, exc: SQLAlchemyError) -> None:
         type(exc).__name__,
         _extract_db_error_code(exc),
     )
+
+
+def _log_redis_error(context: str, exc: RedisError) -> None:
+    """Log concise Redis failure metadata without host, port, credentials, or raw messages."""
+    logger.error("%s (exception=%s)", context, type(exc).__name__)
 
 
 @app.exception_handler(SQLAlchemyError)
@@ -144,6 +151,30 @@ def db_health_check(db: Session = Depends(get_db)) -> dict[str, str]:
     return {
         "status": "ok",
         "database": "connected",
+    }
+
+
+@app.get("/health/redis")
+def redis_health_check() -> dict[str, str]:
+    """Verify Redis connectivity by executing a lightweight PING command."""
+    try:
+        is_connected = verify_redis_connection()
+    except RedisError as exc:
+        _log_redis_error("Redis health check failed", exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Redis connection failed.",
+        ) from exc
+
+    if not is_connected:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Redis health check returned an unexpected result.",
+        )
+
+    return {
+        "status": "ok",
+        "redis": "connected",
     }
 
 

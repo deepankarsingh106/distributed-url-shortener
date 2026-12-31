@@ -90,3 +90,27 @@ def get_block_private_urls() -> bool:
     raise ValueError(
         "BLOCK_PRIVATE_URLS must be a boolean value (true/false, 1/0, yes/no)."
     )
+
+
+def get_redis_settings() -> dict[str, str | int]:
+    """Read and validate Redis connection settings from environment variables."""
+    host = os.getenv("REDIS_HOST", "127.0.0.1").strip() or "127.0.0.1"
+    raw_port = os.getenv("REDIS_PORT", "6379")
+    raw_db = os.getenv("REDIS_DB", "0")
+
+    try:
+        port = int(raw_port)
+        db = int(raw_db)
+    except ValueError as exc:
+        raise ValueError("REDIS_PORT and REDIS_DB must be integers.") from exc
+
+    if not (1 <= port <= 65535):
+        raise ValueError("REDIS_PORT must be between 1 and 65535.")
+    if db < 0:
+        raise ValueError("REDIS_DB must be 0 or greater.")
+
+    return {
+        "host": host,
+        "port": port,
+        "db": db,
+    }
