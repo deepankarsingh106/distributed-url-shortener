@@ -21,6 +21,7 @@ engine = create_engine(
     max_overflow=20,
     pool_timeout=30,
     pool_recycle=1800,
+    hide_parameters=True,
     echo=False,
 )
 

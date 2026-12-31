@@ -52,7 +52,9 @@ def main() -> int:
         print("[OK] SQLAlchemy tables (`urls`) are ready.")
         return 0
     except SQLAlchemyError as exc:
-        print(f"[ERROR] MySQL initialization failed: {exc.__cause__ or exc}")
+        orig_args = getattr(getattr(exc, "orig", None), "args", None)
+        err_code = orig_args[0] if isinstance(orig_args, tuple) and orig_args and isinstance(orig_args[0], int) else "unknown"
+        print(f"[ERROR] MySQL initialization failed (exception={type(exc).__name__}, db_error_code={err_code}).")
         print(
             "Check your backend/.env settings (DB_HOST, DB_PORT, DB_USER, DB_PASSWORD, DB_NAME) "
             "and confirm the MySQL server is running."
